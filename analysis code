@@ -1,0 +1,290 @@
+"""
+Road Accident Risk Prediction - Kaggle Playground Series S5E10
+Complete End-to-End Pipeline
+"""
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.metrics import mean_squared_error
+import lightgbm as lgb
+import xgboost as xgb
+from catboost import CatBoostRegressor
+import warnings
+warnings.filterwarnings('ignore')
+
+RANDOM_STATE = 42
+np.random.seed(RANDOM_STATE)
+
+print("ROAD ACCIDENT RISK PREDICTION - COMPLETE PIPELINE")
+print("[1] Loading data...")
+
+train = pd.read_csv('train.csv')
+test = pd.read_csv('test.csv')
+submission = pd.read_csv('sample_submission.csv')
+
+print(f"Train shape: {train.shape}")
+print(f"Test shape: {test.shape}")
+print(f"Train columns: {train.columns.tolist()}")
+print(f"First few rows of train data:")
+print(train.head())
+
+print("[2] Exploratory Data Analysis")
+print("--- Data Info ---")
+print(train.info())
+print("--- Missing Values ---")
+print(train.isnull().sum())
+print("--- Target Statistics ---")
+print(train['accident_risk'].describe())
+
+categorical_features = ['road_type', 'lighting', 'weather', 'road_signs_present', 
+                        'public_road', 'time_of_day', 'holiday', 'school_season']
+numerical_features = ['num_lanes', 'curvature', 'speed_limit', 'num_reported_accidents']
+
+print(f"Categorical features: {categorical_features}")
+print(f"Numerical features: {numerical_features}")
+print("--- Unique Values in Categorical Features ---")
+for col in categorical_features:
+    if col in train.columns:
+        print(f"{col}: {train[col].nunique()} unique values")
+
+print("[3] Feature Engineering")
+
+def create_features(df):
+    """Create new features from existing ones"""
+    df = df.copy()
+    
+    df['speed_curvature'] = df['speed_limit'] * df['curvature']
+    df['lanes_speed'] = df['num_lanes'] * df['speed_limit']
+    df['accident_per_lane'] = df['num_reported_accidents'] / (df['num_lanes'] + 1)
+    df['speed_squared'] = df['speed_limit'] ** 2
+    df['curvature_squared'] = df['curvature'] ** 2
+    df['risk_score'] = (df['curvature'] * df['speed_limit']) / (df['num_lanes'] + 1)
+    df['log_accidents'] = np.log1p(df['num_reported_accidents'])
+    df['log_speed'] = np.log1p(df['speed_limit'])
+    
+    return df
+
+train_fe = create_features(train)
+test_fe = create_features(test)
+
+print(f"New features created. Train shape: {train_fe.shape}")
+
+print("[4] Preprocessing")
+
+X = train_fe.drop(['id', 'accident_risk'], axis=1)
+y = train_fe['accident_risk']
+X_test = test_fe.drop(['id'], axis=1)
+
+print(f"X shape: {X.shape}")
+print(f"y shape: {y.shape}")
+print(f"X_test shape: {X_test.shape}")
+
+label_encoders = {}
+for col in categorical_features:
+    if col in X.columns:
+        le = LabelEncoder()
+        X[col] = le.fit_transform(X[col].astype(str))
+        X_test[col] = le.transform(X_test[col].astype(str))
+        label_encoders[col] = le
+
+print("Categorical features encoded")
+
+scaler = StandardScaler()
+numerical_cols_to_scale = ['num_lanes', 'curvature', 'speed_limit', 'num_reported_accidents',
+                           'speed_curvature', 'lanes_speed', 'accident_per_lane',
+                           'speed_squared', 'curvature_squared', 'risk_score',
+                           'log_accidents', 'log_speed']
+
+numerical_cols_to_scale = [col for col in numerical_cols_to_scale if col in X.columns]
+
+X[numerical_cols_to_scale] = scaler.fit_transform(X[numerical_cols_to_scale])
+X_test[numerical_cols_to_scale] = scaler.transform(X_test[numerical_cols_to_scale])
+
+print("Numerical features scaled")
+
+print("[5] Model Training with Cross-Validation")
+
+n_folds = 5
+kf = KFold(n_splits=n_folds, shuffle=True, random_state=RANDOM_STATE)
+
+oof_predictions = np.zeros(len(X))
+test_predictions = np.zeros(len(X_test))
+
+models = []
+
+print(f"Training with {n_folds}-fold cross-validation...")
+
+print("--- Training LightGBM ---")
+lgb_params = {
+    'objective': 'regression',
+    'metric': 'rmse',
+    'boosting_type': 'gbdt',
+    'num_leaves': 31,
+    'learning_rate': 0.05,
+    'feature_fraction': 0.8,
+    'bagging_fraction': 0.8,
+    'bagging_freq': 5,
+    'max_depth': -1,
+    'min_child_samples': 20,
+    'reg_alpha': 0.1,
+    'reg_lambda': 0.1,
+    'random_state': RANDOM_STATE,
+    'n_jobs': -1,
+    'verbose': -1
+}
+
+lgb_oof = np.zeros(len(X))
+lgb_test = np.zeros(len(X_test))
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X)):
+    print(f"Fold {fold + 1}/{n_folds}")
+    
+    X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+    y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+    
+    train_data = lgb.Dataset(X_train, label=y_train)
+    val_data = lgb.Dataset(X_val, label=y_val)
+    
+    model = lgb.train(
+        lgb_params,
+        train_data,
+        num_boost_round=1000,
+        valid_sets=[train_data, val_data],
+        callbacks=[lgb.early_stopping(stopping_rounds=50), lgb.log_evaluation(100)]
+    )
+    
+    lgb_oof[val_idx] = model.predict(X_val)
+    lgb_test += model.predict(X_test) / n_folds
+    models.append(model)
+
+lgb_rmse = np.sqrt(mean_squared_error(y, lgb_oof))
+print(f"LightGBM OOF RMSE: {lgb_rmse:.6f}")
+
+print("--- Training XGBoost ---")
+xgb_params = {
+    'objective': 'reg:squarederror',
+    'eval_metric': 'rmse',
+    'learning_rate': 0.05,
+    'max_depth': 6,
+    'min_child_weight': 1,
+    'subsample': 0.8,
+    'colsample_bytree': 0.8,
+    'reg_alpha': 0.1,
+    'reg_lambda': 1,
+    'random_state': RANDOM_STATE,
+    'n_jobs': -1,
+    'tree_method': 'hist'
+}
+
+xgb_oof = np.zeros(len(X))
+xgb_test = np.zeros(len(X_test))
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X)):
+    print(f"Fold {fold + 1}/{n_folds}")
+    
+    X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+    y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+    
+    model = xgb.XGBRegressor(**xgb_params, n_estimators=1000)
+    model.fit(
+        X_train, y_train,
+        eval_set=[(X_train, y_train), (X_val, y_val)],
+        early_stopping_rounds=50,
+        verbose=100
+    )
+    
+    xgb_oof[val_idx] = model.predict(X_val)
+    xgb_test += model.predict(X_test) / n_folds
+
+xgb_rmse = np.sqrt(mean_squared_error(y, xgb_oof))
+print(f"XGBoost OOF RMSE: {xgb_rmse:.6f}")
+
+print("--- Training CatBoost ---")
+cat_params = {
+    'iterations': 1000,
+    'learning_rate': 0.05,
+    'depth': 6,
+    'l2_leaf_reg': 3,
+    'random_seed': RANDOM_STATE,
+    'verbose': 100,
+    'early_stopping_rounds': 50,
+    'task_type': 'CPU'
+}
+
+cat_oof = np.zeros(len(X))
+cat_test = np.zeros(len(X_test))
+
+for fold, (train_idx, val_idx) in enumerate(kf.split(X)):
+    print(f"Fold {fold + 1}/{n_folds}")
+    
+    X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
+    y_train, y_val = y.iloc[train_idx], y.iloc[val_idx]
+    
+    model = CatBoostRegressor(**cat_params)
+    model.fit(
+        X_train, y_train,
+        eval_set=(X_val, y_val),
+        verbose=100
+    )
+    
+    cat_oof[val_idx] = model.predict(X_val)
+    cat_test += model.predict(X_test) / n_folds
+
+cat_rmse = np.sqrt(mean_squared_error(y, cat_oof))
+print(f"CatBoost OOF RMSE: {cat_rmse:.6f}")
+
+print("[6] Ensemble Predictions")
+
+weights = [0.4, 0.3, 0.3]
+
+ensemble_oof = (weights[0] * lgb_oof + 
+                weights[1] * xgb_oof + 
+                weights[2] * cat_oof)
+
+ensemble_test = (weights[0] * lgb_test + 
+                 weights[1] * xgb_test + 
+                 weights[2] * cat_test)
+
+ensemble_rmse = np.sqrt(mean_squared_error(y, ensemble_oof))
+
+print(f"Individual Model RMSE:")
+print(f"  LightGBM: {lgb_rmse:.6f}")
+print(f"  XGBoost:  {xgb_rmse:.6f}")
+print(f"  CatBoost: {cat_rmse:.6f}")
+print(f"Ensemble RMSE: {ensemble_rmse:.6f}")
+
+ensemble_test = np.clip(ensemble_test, 0, 1)
+
+print(f"Final predictions - Min: {ensemble_test.min():.6f}, Max: {ensemble_test.max():.6f}")
+
+print("[7] Feature Importance (from first LightGBM model)")
+
+feature_importance = pd.DataFrame({
+    'feature': X.columns,
+    'importance': models[0].feature_importance(importance_type='gain')
+})
+feature_importance = feature_importance.sort_values('importance', ascending=False)
+
+print("Top 15 Most Important Features:")
+print(feature_importance.head(15))
+
+print("[8] Creating Submission File")
+
+submission['accident_risk'] = ensemble_test
+submission.to_csv('submission.csv', index=False)
+
+print("Submission file created: submission.csv")
+print(f"Submission shape: {submission.shape}")
+print("First few predictions:")
+print(submission.head(10))
+
+print("PIPELINE COMPLETED SUCCESSFULLY!")
+print(f"Final Ensemble RMSE (OOF): {ensemble_rmse:.6f}")
+print("Next steps:")
+print("1. Submit 'submission.csv' to Kaggle")
+print("2. Monitor leaderboard score")
+print("3. Consider further feature engineering or hyperparameter tuning")
